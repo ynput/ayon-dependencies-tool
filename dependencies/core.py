@@ -58,6 +58,158 @@ ConstraintClassesHint = Union[
 ]
 
 PLATFORM_NAME = platform.system().lower()
+# Supported CPU architectures of dependency packages and installers
+KNOWN_ARCHS = ("x86_64", "arm64")
+
+
+def normalize_arch(arch: Optional[str]) -> Optional[str]:
+    """Normalize CPU architecture name.
+
+    Values that are not recognized are only lowercased, they are not valid
+        values for server.
+
+    Args:
+        arch (Optional[str]): Architecture name e.g. from
+            'platform.machine()'.
+
+    Returns:
+        Optional[str]: Normalized architecture name 'x86_64' or 'arm64'.
+
+    """
+    if not arch:
+        return None
+    arch = arch.lower()
+    if arch in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if arch in ("arm64", "aarch64") or arch.startswith("armv8"):
+        return "arm64"
+    return arch
+
+
+def sanitize_distro(distro_name: Optional[str]) -> Optional[str]:
+    """Sanitize linux distribution name to match server requirements.
+
+    Value is lowercased and all characters except 'a-z0-9' are removed.
+
+    Args:
+        distro_name (Optional[str]): Distribution name e.g. 'rocky9'.
+
+    Returns:
+        Optional[str]: Sanitized distribution name or None if empty.
+
+    """
+    if not distro_name:
+        return None
+    return re.sub(r"[^a-z0-9]", "", distro_name.lower()) or None
+
+
+def get_platform_tag(
+    platform_name: str,
+    distro_name: Optional[str] = None,
+    arch: Optional[str] = None,
+) -> str:
+    """Platform tag '{platform}[-{distro}][-{arch}]'.
+
+    Distro is used only for linux.
+
+    Examples:
+        'windows-x86_64', 'darwin-arm64', 'linux-rocky9-x86_64', 'linux'
+
+    Returns:
+        str: Platform tag.
+
+    """
+    parts = [platform_name]
+    if distro_name and platform_name == "linux":
+        parts.append(distro_name)
+    if arch:
+        parts.append(arch)
+    return "-".join(parts)
+
+
+def get_platform_tag_fallbacks(
+    platform_name: str,
+    distro_name: Optional[str] = None,
+    arch: Optional[str] = None,
+) -> list[str]:
+    """Platform tags acceptable for the identity, most specific first.
+
+    There is no fallback to a different distro or a different arch.
+
+    Returns:
+        list[str]: Platform tags e.g. for 'linux', 'rocky9', 'x86_64':
+            ['linux-rocky9-x86_64', 'linux-rocky9', 'linux-x86_64', 'linux']
+
+    """
+    if platform_name != "linux":
+        distro_name = None
+    output = []
+    for item in (
+        (distro_name, arch),
+        (distro_name, None),
+        (None, arch),
+        (None, None),
+    ):
+        tag = get_platform_tag(platform_name, *item)
+        if tag not in output:
+            output.append(tag)
+    return output
+
+
+def _get_current_distro() -> Optional[str]:
+    if PLATFORM_NAME != "linux":
+        return None
+    return sanitize_distro(f"{distro.id()}{distro.major_version()}")
+
+
+# Identity of this machine
+DISTRO = _get_current_distro()
+ARCH = normalize_arch(platform.machine())
+PLATFORM_TAG = get_platform_tag(PLATFORM_NAME, DISTRO, ARCH)
+
+
+def validate_platform_identity() -> None:
+    """Validate that distro and arch of this machine are usable.
+
+    Raises:
+        RuntimeError: When architecture is not supported or linux
+            distribution could not be detected.
+
+    """
+    if ARCH not in KNOWN_ARCHS:
+        raise RuntimeError(
+            f"Unsupported CPU architecture '{platform.machine()}'."
+            f" Supported are: {', '.join(KNOWN_ARCHS)}."
+        )
+
+    if PLATFORM_NAME != "linux":
+        return
+
+    if not DISTRO:
+        raise RuntimeError("Failed to detect linux distribution.")
+
+    if DISTRO in KNOWN_ARCHS:
+        raise RuntimeError(f"Invalid linux distribution name '{DISTRO}'.")
+
+
+def get_item_platform_tag(item: dict[str, Any]) -> str:
+    """Platform tag of installer or dependency package from server.
+
+    Older servers do not provide 'platformTag', 'distro' or 'arch'.
+
+    Args:
+        item (dict[str, Any]): Installer or dependency package data.
+
+    Returns:
+        str: Platform tag.
+
+    """
+    platform_tag = item.get("platformTag")
+    if platform_tag:
+        return platform_tag
+    return get_platform_tag(
+        item["platform"], item.get("distro"), item.get("arch")
+    )
 
 
 @dataclass
@@ -150,13 +302,50 @@ def find_installer_by_name(
     bundle_name: str,
     installer_name: str,
 ) -> dict[str, Any]:
+    """Find installer for bundle that is usable on this machine.
+
+    Installer must match platform. Distro and arch of installer must match
+        this machine or not be set (generic installer). The most specific
+        installer is used.
+
+    Args:
+        con (ayon_api.ServerAPI): Connection to server.
+        bundle_name (str): Bundle name.
+        installer_name (str): Installer version.
+
+    Returns:
+        dict[str, Any]: Installer data.
+
+    Raises:
+        ValueError: When there is not any matching installer.
+
+    """
+    installers_by_tag = {}
     for installer in con.get_installers()["installers"]:
         if (
             installer["platform"] == PLATFORM_NAME
             and installer["version"] == installer_name
         ):
+            installers_by_tag[get_item_platform_tag(installer)] = installer
+
+    tag_fallbacks = get_platform_tag_fallbacks(PLATFORM_NAME, DISTRO, ARCH)
+    for platform_tag in tag_fallbacks:
+        installer = installers_by_tag.get(platform_tag)
+        if installer is not None:
             return installer
-    raise ValueError(f"{bundle_name} must have installer present.")
+
+    if not installers_by_tag:
+        raise ValueError(
+            f"{bundle_name} must have installer present."
+            f" Installer '{installer_name}' for platform"
+            f" '{PLATFORM_NAME}' was not found."
+        )
+    raise ValueError(
+        f"{bundle_name} must have installer present. Installer"
+        f" '{installer_name}' is not available for '{PLATFORM_TAG}'"
+        f" (accepted: {', '.join(tag_fallbacks)};"
+        f" available: {', '.join(sorted(installers_by_tag))})."
+    )
 
 
 def get_installer_toml(installer: dict[str, Any]) -> dict[str, Any]:
@@ -972,8 +1161,9 @@ def prepare_zip_venv(venv_path, runtime_site_packages, output_root):
     """
     start = time.time()
     basename = create_dependency_package_basename()
-    if PLATFORM_NAME == "linux":
-        basename += f"-{distro.id()}{distro.major_version()}"
+    if DISTRO:
+        basename += f"-{DISTRO}"
+    basename += f"-{ARCH}"
     zip_file_name = f"{basename}.zip"
     venv_zip_path = os.path.join(output_root, zip_file_name)
     print(f"Zipping new package to {venv_zip_path}...")
@@ -992,6 +1182,10 @@ def get_applicable_package(
     different versions of addons (eg. no change in dependency, but change in
     functionality)
 
+    Only packages with the same platform, distro and arch as this machine
+    are used. Legacy packages without distro or arch are not reused because
+    it is not known on which variant they were created.
+
     Args:
         con (ayon_api.ServerApi): Connection to AYON server.
         new_toml (dict[str, Any]): Data of regular pyproject.toml file.
@@ -1004,6 +1198,12 @@ def get_applicable_package(
         sorted(new_toml["tool"]["poetry"]["dependencies"].items())
     )
     for package in con.get_dependency_packages()["packages"]:
+        if (
+            package["platform"] != PLATFORM_NAME
+            or package.get("distro") != DISTRO
+            or package.get("arch") != ARCH
+        ):
+            continue
         package_python_packages = dict(sorted(
             package["pythonModules"].items())
         )
@@ -1100,13 +1300,10 @@ def prepare_package_data(
     package_name = os.path.basename(venv_zip_path)
     checksum = calculate_hash(venv_zip_path)
 
-    distro_short = None
-    if PLATFORM_NAME == "linux":
-        distro_short = f"{distro.id()}{distro.major_version()}"
-
     return {
         "filename": package_name,
-        "distro_short": distro_short,
+        "distro": DISTRO,
+        "arch": ARCH,
         "python_version": python_version,
         "python_modules": python_modules,
         "source_addons": copy.deepcopy(addons),
@@ -1170,12 +1367,27 @@ def upload_to_server(con, venv_zip_path, package_data):
     """
     start = time.time()
     print("Uploading package to server...")
-    # TODO remove this when 'create_dependency_package' does allow the
-    #   arguments
-    package_data = copy.deepcopy(package_data)
-    package_data.pop("distro_short")
+    # Create the body directly because 'create_dependency_package'
+    #   of older ayon-python-api does not support 'distro' and 'arch'.
+    # Servers that do not support the fields ignore them.
+    post_body = {
+        "filename": package_data["filename"],
+        "pythonModules": package_data["python_modules"],
+        "sourceAddons": package_data["source_addons"],
+        "installerVersion": package_data["installer_version"],
+        "checksum": package_data["checksum"],
+        "checksumAlgorithm": package_data["checksum_algorithm"],
+        "size": package_data["file_size"],
+        "platform": package_data["platform_name"],
+        "arch": package_data["arch"],
+    }
+    if package_data["python_version"]:
+        post_body["pythonVersion"] = package_data["python_version"]
+    if package_data["distro"]:
+        post_body["distro"] = package_data["distro"]
 
-    con.create_dependency_package(**package_data)
+    response = con.post("desktop/dependencyPackages", **post_body)
+    response.raise_for_status()
     con.upload_dependency_package(
         venv_zip_path,
         package_data["filename"]
@@ -1186,10 +1398,19 @@ def upload_to_server(con, venv_zip_path, package_data):
 def update_bundle_with_package(con, bundle, package_data):
     """Assign `package_name` to `bundle`
 
+    Package is assigned to platform tag key of the package
+        (e.g. 'linux-rocky9-x86_64'). Plain platform key (e.g. 'linux'),
+        used by older AYON launchers, is set only if it is empty or if it
+        points to a package with the same platform tag.
+
+    Servers without support of platform variants get only plain platform
+        key.
+
     Args:
         con (ayon_api.ServerAPI)
         bundle (Bundle)
-        package_data (dict[str, Any])
+        package_data (dict[str, Any]): Created package data or package
+            data from server.
     """
 
     package_name = package_data["filename"]
@@ -1197,9 +1418,49 @@ def update_bundle_with_package(con, bundle, package_data):
         f"Updating bundle '{bundle.name}' with"
         f" new package '{package_name}'..."
     )
-    platform_name = package_data["platform_name"]
-    dependency_packages = copy.deepcopy(bundle.dependency_packages)
-    dependency_packages[platform_name] = package_name
+    packages_by_filename = {
+        package["filename"]: package
+        for package in con.get_dependency_packages()["packages"]
+    }
+    package = packages_by_filename.get(package_name)
+    if package is None:
+        raise ValueError(
+            f"Dependency package '{package_name}' was not found on server."
+        )
+
+    # Use current state of bundle, other workers might have changed
+    #   dependency packages of other platform variants meanwhile
+    current_bundle = get_bundles(con).get(bundle.name, bundle)
+    dependency_packages = copy.deepcopy(current_bundle.dependency_packages)
+    platform_name = package["platform"]
+    if "platformTag" not in package:
+        print(
+            "Server does not support platform variants,"
+            f" setting package only to '{platform_name}'."
+        )
+        dependency_packages[platform_name] = package_name
+        con.update_bundle(bundle.name, dependency_packages=dependency_packages)
+        return
+
+    platform_tag = get_item_platform_tag(package)
+    dependency_packages[platform_tag] = package_name
+
+    # Backwards compatibility for launchers that use only plain platform key
+    current_package = None
+    current_filename = dependency_packages.get(platform_name)
+    if current_filename:
+        current_package = packages_by_filename.get(current_filename)
+
+    if (
+        current_package is None
+        or get_item_platform_tag(current_package) == platform_tag
+    ):
+        dependency_packages[platform_name] = package_name
+    else:
+        print(
+            f"Keeping '{current_filename}' for '{platform_name}',"
+            " it was created for different platform variant."
+        )
     con.update_bundle(bundle.name, dependency_packages=dependency_packages)
 
 
@@ -1432,6 +1693,9 @@ def _create_bundle_package(
     output_root: str,
     destination_root: Optional[str] = None,
 ) -> Optional[str]:
+    validate_platform_identity()
+    print(f"Creating dependency package for '{PLATFORM_TAG}'.")
+
     bundles_by_name = get_bundles(con)
 
     bundle = bundles_by_name.get(bundle_name)
@@ -1502,6 +1766,7 @@ def _create_package(
     venv_info: VenvInfo | None = None,
     full_toml_data: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    validate_platform_identity()
     if venv_info is None:
         venv_info = prepare_new_venv(
             output_root,
