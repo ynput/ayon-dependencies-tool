@@ -26,6 +26,16 @@ Implemented commands:
 - `listen` - starts service connecting to AYON server and listening for events to trigger main process (TBD)
 - `list-bundles` - lists all bundles on AYON server
 
+Platform variants:
+- Dependency package is created for the machine where the tool runs. It is identified by platform tag `{platform}[-{distro}][-{arch}]`, e.g. `windows-x86_64`, `darwin-arm64` or `linux-rocky9-x86_64`.
+    - `distro` is used only on Linux, built from distribution id and major version (e.g. `rocky9`, `ubuntu22`).
+    - `arch` is normalized CPU architecture, `x86_64` or `arm64`.
+- Package filename contains the distro and arch (e.g. `ayon_2601011200_linux-rocky9-x86_64.zip`) and the package is uploaded with `distro` and `arch` metadata.
+- The installer of the bundle is matched by platform, distro and arch. Installers without distro or arch are used as generic fallback. Installer of a different distro or arch is never used.
+- Bundle `dependencyPackages` is updated under the platform tag key. The plain platform key (`windows`, `linux`, `darwin`), which is used by older AYON launchers, is set only if it is empty or if it points to a package of the same platform tag.
+- Existing package is reused only if it has the same platform, distro and arch.
+- Servers without platform variants support get only the plain platform key.
+
 TODO:
 - [ ] force to reuse python version from Installer (make `pyenv` required)
 - [ ] safe runtime dependencies
