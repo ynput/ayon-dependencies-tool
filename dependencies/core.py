@@ -195,7 +195,9 @@ def validate_platform_identity() -> None:
 def get_item_platform_tag(item: dict[str, Any]) -> str:
     """Platform tag of installer or dependency package from server.
 
-    Older servers do not provide 'platformTag', 'distro' or 'arch'.
+    Older servers do not provide 'platformTag', 'distroShort' or 'arch'.
+        Servers 1.15.10+ store 'distroShort' but may not know 'arch',
+        item without arch is generic for all architectures.
 
     Args:
         item (dict[str, Any]): Installer or dependency package data.
@@ -208,7 +210,9 @@ def get_item_platform_tag(item: dict[str, Any]) -> str:
     if platform_tag:
         return platform_tag
     return get_platform_tag(
-        item["platform"], item.get("distro"), item.get("arch")
+        item["platform"],
+        sanitize_distro(item.get("distroShort")),
+        item.get("arch"),
     )
 
 
@@ -1182,9 +1186,10 @@ def get_applicable_package(
     different versions of addons (eg. no change in dependency, but change in
     functionality)
 
-    Only packages with the same platform, distro and arch as this machine
-    are used. Legacy packages without distro or arch are not reused because
-    it is not known on which variant they were created.
+    Only packages with the same platform tag as this machine are used
+        (same platform, distribution and arch). Packages without
+        distribution or arch (older servers) are not reused because it is
+        not known on which variant they were created.
 
     Args:
         con (ayon_api.ServerApi): Connection to AYON server.
@@ -1198,11 +1203,7 @@ def get_applicable_package(
         sorted(new_toml["tool"]["poetry"]["dependencies"].items())
     )
     for package in con.get_dependency_packages()["packages"]:
-        if (
-            package["platform"] != PLATFORM_NAME
-            or package.get("distro") != DISTRO
-            or package.get("arch") != ARCH
-        ):
+        if get_item_platform_tag(package) != PLATFORM_TAG:
             continue
         package_python_packages = dict(sorted(
             package["pythonModules"].items())
@@ -1302,7 +1303,7 @@ def prepare_package_data(
 
     return {
         "filename": package_name,
-        "distro": DISTRO,
+        "distro_short": DISTRO,
         "arch": ARCH,
         "python_version": python_version,
         "python_modules": python_modules,
@@ -1368,7 +1369,7 @@ def upload_to_server(con, venv_zip_path, package_data):
     start = time.time()
     print("Uploading package to server...")
     # Create the body directly because 'create_dependency_package'
-    #   of older ayon-python-api does not support 'distro' and 'arch'.
+    #   of older ayon-python-api does not support 'distroShort' and 'arch'.
     # Servers that do not support the fields ignore them.
     post_body = {
         "filename": package_data["filename"],
@@ -1383,8 +1384,8 @@ def upload_to_server(con, venv_zip_path, package_data):
     }
     if package_data["python_version"]:
         post_body["pythonVersion"] = package_data["python_version"]
-    if package_data["distro"]:
-        post_body["distro"] = package_data["distro"]
+    if package_data["distro_short"]:
+        post_body["distroShort"] = package_data["distro_short"]
 
     response = con.post("desktop/dependencyPackages", **post_body)
     response.raise_for_status()
