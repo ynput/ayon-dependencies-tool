@@ -9,6 +9,18 @@ pyproject.toml files, create one merged pyproject.toml (it tries to find common 
 Addon dependencies are read from `[project] dependencies` (PEP 621), or from `[tool.poetry.dependencies]` if
 `[project] dependencies` are not defined. Runtime dependencies are read from `[ayon.runtimeDependencies]`.
 
+`[ayon.runtimeDependencies]` can be a table, with optional `windows`, `linux` and `darwin` sub-tables for platform
+specific dependencies, or a list of PEP 508 requirements like `[project] dependencies`. Markers in the list are
+evaluated when the dependency package is created, for the current platform and the installer python version.
+
+```toml
+[ayon]
+runtimeDependencies = [
+    "opentimelineio==0.17.0",
+    "pywin32==306; sys_platform == 'win32'",
+]
+```
+
 Then it uses Poetry to create new venv, zips it and provides this to AYON server for distribution.
 
 It is expected to run on machine that has set reasonable development environment.

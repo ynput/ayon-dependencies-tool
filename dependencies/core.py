@@ -285,6 +285,7 @@ def _convert_pep440_specifier(specifier: str) -> str:
 
 def _pep508_to_poetry_dependencies(
     requirements: list[str],
+    marker_env: Optional[dict[str, str]] = None,
 ) -> dict[str, Union[str, dict[str, Any]]]:
     """Convert PEP 508 requirements to poetry dependencies format.
 
@@ -301,7 +302,10 @@ def _pep508_to_poetry_dependencies(
         }
 
     Args:
-        requirements (list[str]): Requirements from 'project.dependencies'.
+        requirements (list[str]): PEP 508 requirements.
+        marker_env (Optional[dict[str, str]]): Evaluate markers with this
+            environment (on top of the current environment) and skip
+            requirements that do not match, instead of keeping the markers.
 
     Returns:
         dict[str, Union[str, dict[str, Any]]]: Dependencies in the same
@@ -314,8 +318,13 @@ def _pep508_to_poetry_dependencies(
             req = Requirement(requirement)
         except InvalidRequirement as exc:
             raise ValueError(
-                f"Invalid requirement '{requirement}' in project.dependencies"
+                f"Invalid requirement '{requirement}'"
             ) from exc
+
+        if req.marker and marker_env is not None:
+            if not req.marker.evaluate(marker_env):
+                continue
+            req.marker = None
 
         if req.url:
             link = Link(req.url)
@@ -370,6 +379,45 @@ def get_toml_dependencies(
         .get("poetry", {})
         .get("dependencies")
     ) or {}
+
+
+def get_toml_runtime_dependencies(
+    toml_data: dict[str, Any],
+    python_version: Optional[str] = None,
+) -> dict[str, Any]:
+    """Get runtime dependencies defined in pyproject.toml content.
+
+    'ayon.runtimeDependencies' can be a table of dependencies (with
+        optional platform sub-tables), or a list of PEP 508 requirements.
+        Markers of PEP 508 requirements are evaluated for the current
+        platform and 'python_version'.
+
+    Args:
+        toml_data (dict[str, Any]): Content of pyproject.toml.
+        python_version (Optional[str]): Python version of dependency
+            package used to evaluate markers e.g. '3.11.9'.
+
+    Returns:
+        dict[str, Any]: Runtime dependencies in table format.
+
+    """
+    runtime_deps = toml_data.get("ayon", {}).get("runtimeDependencies")
+    if not runtime_deps:
+        return {}
+
+    if not isinstance(runtime_deps, list):
+        return runtime_deps
+
+    marker_env = {}
+    try:
+        python_v = version.Version(str(python_version))
+    except version.InvalidVersion:
+        python_v = None
+
+    if python_v is not None:
+        marker_env["python_version"] = f"{python_v.major}.{python_v.minor}"
+        marker_env["python_full_version"] = str(python_v)
+    return _pep508_to_poetry_dependencies(runtime_deps, marker_env)
 
 
 def merge_tomls_dependencies(
@@ -483,8 +531,7 @@ def merge_tomls_runtime(
 
     Looks for mininimal compatible version from both tomls.
 
-    Handles sections:
-        - ["tool"]["poetry"]["dependencies"]
+    Handles sections of 'addon_toml':
         - ["ayon"]["runtimeDependencies"]
 
     Returns:
@@ -495,15 +542,17 @@ def merge_tomls_runtime(
             cannot be resolved.
     """
 
+    main_dependencies = (
+        main_toml["tool"]["poetry"].setdefault("dependencies", {})
+    )
     # handle runtime dependencies
-    addon_poetry = addon_toml.get("ayon", {}).get("runtimeDependencies")
+    addon_poetry = get_toml_runtime_dependencies(
+        addon_toml, main_dependencies.get("python")
+    )
     if not addon_poetry:
         return main_toml
 
     _fill_platform_runtime(addon_poetry)
-    main_dependencies = (
-        main_toml["tool"]["poetry"].setdefault("dependencies", {})
-    )
     main_runtime = main_toml["ayon"]["runtimeDependencies"]
     _fill_platform_runtime(main_runtime)
 
@@ -1494,7 +1543,10 @@ def _print_installer_data(installer: dict[str, Any]) -> None:
     print(f"└{sep_mid}┘")
 
 
-def _print_addons_data(addons: dict[str, dict[str, Any]]) -> None:
+def _print_addons_data(
+    addons: dict[str, dict[str, Any]],
+    python_version: Optional[str] = None,
+) -> None:
     dep_label = "Dependencies:"
     runtime_dep_label = "Runtime Dependencies:"
 
@@ -1503,7 +1555,9 @@ def _print_addons_data(addons: dict[str, dict[str, Any]]) -> None:
         addon_version = toml_data["addon_version"]
 
         addon_title = f"{addon_name} {addon_version}"
-        runtime_deps = toml_data.get("ayon", {}).get("runtimeDependencies")
+        runtime_deps = get_toml_runtime_dependencies(
+            toml_data, python_version
+        )
         deps = get_toml_dependencies(toml_data)
         if not runtime_deps and not deps:
             continue
@@ -1562,7 +1616,7 @@ def _create_bundle_package(
     installer_toml_data = get_installer_toml(installer)
 
     _print_installer_data(installer)
-    _print_addons_data(bundle_addons_toml)
+    _print_addons_data(bundle_addons_toml, installer["pythonVersion"])
 
     full_toml_data = get_full_toml(
         installer_toml_data,
