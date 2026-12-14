@@ -6,6 +6,9 @@ This tool is backend portion of Addon distribution of dependencies for [AYON lau
 This collects info about all enabled addons on the [AYON server](https://github.com/ynput/ayon-docker) based on bundle name, reads their
 pyproject.toml files, create one merged pyproject.toml (it tries to find common denominator for dependency version).
 
+Addon dependencies are read from `[project] dependencies` (PEP 621), or from `[tool.poetry.dependencies]` if
+`[project] dependencies` are not defined. Runtime dependencies are read from `[ayon.runtimeDependencies]`.
+
 Then it uses Poetry to create new venv, zips it and provides this to AYON server for distribution.
 
 It is expected to run on machine that has set reasonable development environment.

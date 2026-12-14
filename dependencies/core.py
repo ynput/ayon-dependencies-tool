@@ -14,6 +14,7 @@ import time
 
 from typing import Union, Any, Optional
 from packaging import version
+from packaging.requirements import Requirement, InvalidRequirement
 from dataclasses import dataclass
 
 import tomlkit as toml
@@ -256,6 +257,121 @@ def _merge_dependency(
     return str(dep_info_c.intersect(resolved_vers))
 
 
+def _convert_pep440_specifier(specifier: str) -> str:
+    """Convert PEP 440 specifier to format understood by 'parse_constraint'.
+
+    Compatible release '~=1.4.2' is converted to '>=1.4.2,<1.5' and
+        arbitrary equality '===1.0' to '==1.0'.
+
+    Args:
+        specifier (str): Single PEP 440 specifier e.g. '>=1.0'.
+
+    Returns:
+        str: Converted specifier.
+
+    """
+    if specifier.startswith("==="):
+        return specifier[1:]
+
+    if not specifier.startswith("~="):
+        return specifier
+
+    release = version.parse(specifier[2:]).release
+    upper = list(release[:-1])
+    upper[-1] += 1
+    upper_s = ".".join(str(part) for part in upper)
+    return f">={specifier[2:]},<{upper_s}"
+
+
+def _pep508_to_poetry_dependencies(
+    requirements: list[str],
+) -> dict[str, Union[str, dict[str, Any]]]:
+    """Convert PEP 508 requirements to poetry dependencies format.
+
+    Example:
+        >>> _pep508_to_poetry_dependencies([
+        ...     "requests>=2.0,<3",
+        ...     "pywin32==306; sys_platform == 'win32'",
+        ...     "mylib @ git+https://github.com/org/mylib.git@v1.0",
+        ... ])
+        {
+            "requests": "<3,>=2.0",
+            "pywin32": {"version": "==306", "markers": "sys_platform == 'win32'"},
+            "mylib": {"git": "https://github.com/org/mylib.git", "rev": "v1.0"},
+        }
+
+    Args:
+        requirements (list[str]): Requirements from 'project.dependencies'.
+
+    Returns:
+        dict[str, Union[str, dict[str, Any]]]: Dependencies in the same
+            format as 'tool.poetry.dependencies'.
+
+    """
+    output = {}
+    for requirement in requirements:
+        try:
+            req = Requirement(requirement)
+        except InvalidRequirement as exc:
+            raise ValueError(
+                f"Invalid requirement '{requirement}' in project.dependencies"
+            ) from exc
+
+        if req.url:
+            link = Link(req.url)
+            if link.scheme.startswith("git+"):
+                url = ParsedUrl.parse(link.url)
+                dep_info = {"git": url.url}
+                if url.rev:
+                    dep_info["rev"] = url.rev
+            else:
+                dep_info = {"url": req.url}
+        else:
+            dep_info = ",".join(
+                _convert_pep440_specifier(str(spec))
+                for spec in req.specifier
+            ) or "*"
+
+        if req.extras or req.marker:
+            if isinstance(dep_info, str):
+                dep_info = {"version": dep_info}
+            if req.extras:
+                dep_info["extras"] = sorted(req.extras)
+            if req.marker:
+                dep_info["markers"] = str(req.marker)
+
+        output[req.name] = dep_info
+    return output
+
+
+def get_toml_dependencies(
+    toml_data: dict[str, Any]
+) -> dict[str, Union[str, dict[str, Any]]]:
+    """Get dependencies defined in pyproject.toml content.
+
+    Dependencies are taken from 'project.dependencies' (PEP 621), if not
+        available then from 'tool.poetry.dependencies'.
+
+    Args:
+        toml_data (dict[str, Any]): Content of pyproject.toml.
+
+    Returns:
+        dict[str, Union[str, dict[str, Any]]]: Dependencies in format of
+            'tool.poetry.dependencies'.
+
+    """
+    project_dependencies = toml_data.get("project", {}).get("dependencies")
+    if project_dependencies:
+        return _pep508_to_poetry_dependencies(project_dependencies)
+
+    return (
+        toml_data
+        .get("tool", {})
+        .get("poetry", {})
+        .get("dependencies")
+    ) or {}
+
+
 def merge_tomls_dependencies(
     main_toml: dict[str, dict[str, Any]],
     addon_toml: dict[str, dict[str, Any]],
@@ -265,9 +381,8 @@ def merge_tomls_dependencies(
 
     Looks for mininimal compatible version from both tomls.
 
-    Handles sections:
-        - ["tool"]["poetry"]["dependencies"]
-        - ["ayon"]["runtimeDependencies"]
+    Handles sections of 'addon_toml':
+        - ["project"]["dependencies"] or ["tool"]["poetry"]["dependencies"]
 
     Returns:
         (dict): updated 'main_toml' with additional/updated dependencies
@@ -279,12 +394,7 @@ def merge_tomls_dependencies(
     main_dependencies = (
         main_toml["tool"]["poetry"].setdefault("dependencies", {})
     )
-    addon_dependencies = (
-        addon_toml
-        .get("tool", {})
-        .get("poetry", {})
-        .get("dependencies")
-    ) or {}
+    addon_dependencies = get_toml_dependencies(addon_toml)
 
     for dependency, dep_version in addon_dependencies.items():
         main_version = main_dependencies.get(dependency)
@@ -1394,7 +1504,7 @@ def _print_addons_data(addons: dict[str, dict[str, Any]]) -> None:
 
         addon_title = f"{addon_name} {addon_version}"
         runtime_deps = toml_data.get("ayon", {}).get("runtimeDependencies")
-        deps = toml_data.get("tool", {}).get("poetry", {}).get("dependencies")
+        deps = get_toml_dependencies(toml_data)
         if not runtime_deps and not deps:
             continue
         if not runtime_deps:

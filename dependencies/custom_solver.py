@@ -172,6 +172,10 @@ def _dep_to_requirement(name: str, value: Any) -> Optional[str]:
         return name
 
     if isinstance(value, dict):
+        # Extras: {"version": "...", "extras": ["..."]}
+        if value.get("extras"):
+            name = f"{name}[{','.join(value['extras'])}]"
+
         # Git dependency: {"git": "...", "rev": "..."}
         if "git" in value:
             url = value["git"]
