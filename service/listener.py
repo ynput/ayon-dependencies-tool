@@ -1,13 +1,13 @@
 import sys
 import time
 import signal
-import platform
 
 import ayon_api
 from nxtools import logging
 from nxtools import log_traceback
 
 from dependencies import create_package
+from dependencies.core import PLATFORM_TAG
 
 SOURCE_TOPIC = "bundle.created"
 
@@ -20,11 +20,13 @@ class DependenciesToolListener:
         created or updated to start full creation of dependency package.
 
         After consuming event from `"bundle.updated"` topic new event is
-        created on "dependencies.creating_package.{platform_name}" to follow
+        created on "dependencies.creating_package.{platform_tag}" to follow
         state of creation job.
 
-        There might be multiple processing workers, each for specific OS. Each
-        is automatically listening on separate topic.
+        There might be multiple processing workers, each for specific platform
+        variant (platform, linux distribution and CPU architecture e.g.
+        'linux-rocky9-x86_64'). Each is automatically listening on separate
+        topic.
 
         It is responsibility of server (or addon) to trigger so many events on
         so many topics as it is required.
@@ -46,8 +48,7 @@ class DependenciesToolListener:
         """
         logging.info("Start listening for Ayon Events...")
 
-        platform_name = platform.system().lower()
-        target_topic = f"dependencies.creating_package.{platform_name}"
+        target_topic = f"dependencies.creating_package.{PLATFORM_TAG}"
 
         while True:
             event = ayon_api.enroll_event_job(
